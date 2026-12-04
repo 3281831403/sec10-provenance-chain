@@ -45,7 +45,7 @@ def _glob(pattern, value):
 
 
 def _level(value):
-    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= 8:
+    if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= MAX_LEVEL:
         raise ValueError(ERROR)
     return value
 
@@ -104,14 +104,17 @@ def _policy(policy):
 def canonical_record(record):
     """Return the canonical text of one provenance record."""
     cooked = _record(record)
-    materials = [(item["uri"] + "=" + item["digest"]) for item in cooked["materials"]]
-    subjects = [(item["name"] + "=" + item["digest"]) for item in cooked["subjects"]]
+    materials = sorted(cooked["materials"], key=lambda item: item["uri"])
+    subjects = sorted(cooked["subjects"], key=lambda item: item["name"])
+    material_line = ";".join(item["uri"] + "=" + item["digest"] for item in materials)
+    subject_line = ";".join(item["name"] + "=" + item["digest"] for item in subjects)
     return "\n".join([
         cooked["builder"],
+        cooked["build_type"],
         cooked["source"],
         str(cooked["level"]),
-        ";".join(materials),
-        ";".join(subjects),
+        material_line,
+        subject_line,
     ])
 
 
@@ -124,7 +127,7 @@ def check_level(record, policy):
     """Return True when the record level satisfies the policy floor."""
     cooked_policy = _policy(policy)
     cooked = _record(record)
-    return cooked["level"] > cooked_policy["min_level"]
+    return cooked["level"] >= cooked_policy["min_level"]
 
 
 def verify_signature(record, key):
@@ -132,7 +135,7 @@ def verify_signature(record, key):
     cooked = _record(record)
     _hex(key)
     expected = hashlib.sha256((canonical_record(record) + "|" + key).encode("utf-8")).hexdigest()
-    return hmac.compare_digest(cooked["signature"][:32], expected[:32])
+    return hmac.compare_digest(cooked["signature"], expected)
 
 
 def chain_linked(chain):
@@ -142,7 +145,7 @@ def chain_linked(chain):
     cooked = [_record(item) for item in chain]
     for index in range(1, len(cooked)):
         previous = {item["digest"] for item in cooked[index - 1]["subjects"]}
-        current = {item["digest"] for item in cooked[index]["subjects"]}
+        current = {item["digest"] for item in cooked[index]["materials"]}
         if not previous & current:
             return False
     return True
@@ -155,7 +158,7 @@ def open_verify(policy, chain):
     return {
         "stage": "ingest",
         "policy": _policy(policy),
-        "chain": tuple(_record(item) for item in chain) if isinstance(chain, (list, tuple)) else chain,
+        "chain": tuple(_record(item) for item in chain),
         "count": 0,
         "result": None,
     }
@@ -169,21 +172,27 @@ def advance_verify(session, stage):
         raise ValueError(ERROR)
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError(ERROR)
     state = dict(session)
     state["stage"] = stage
     if stage == "identity":
         for record in state["chain"]:
-            if not any(record["builder"].startswith(item) for item in state["policy"]["builders"]):
+            if not any(record["builder"] == item for item in state["policy"]["builders"]):
                 raise ValueError(ERROR)
             if record["build_type"] != state["policy"]["build_type"]:
                 raise ValueError(ERROR)
-            if state["policy"]["source"] != record["source"]:
+            if not _glob(state["policy"]["source"], record["source"]):
                 raise ValueError(ERROR)
     elif stage == "structure":
         for record in state["chain"]:
             if not check_level(record, state["policy"]):
+                raise ValueError(ERROR)
+            material_digests = [item["digest"] for item in record["materials"]]
+            subject_digests = [item["digest"] for item in record["subjects"]]
+            if len(set(material_digests)) != len(material_digests):
+                raise ValueError(ERROR)
+            if len(set(subject_digests)) != len(subject_digests):
                 raise ValueError(ERROR)
         state["count"] = len(state["chain"])
     elif stage == "links":
@@ -223,6 +232,9 @@ def verify_chain(policy, chain):
         session = advance_verify(session, "structure")
     except ValueError:
         return result
+    # The record count is fixed when the structure gate passes and must
+    # survive every later failure.
+    result["records"] = session["count"]
     result["stage"] = "links"
     result["reason"] = "broken_chain"
     try:
